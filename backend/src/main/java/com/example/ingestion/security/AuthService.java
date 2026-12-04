@@ -56,6 +56,14 @@ public class AuthService {
         this.timingHash = encoder.encode("timing-equalizer-not-a-real-password");
     }
 
+    public boolean isInitialAdminPassword(String password) {
+        if (password == null || password.isBlank()) return false;
+        SysUser admin = users.selectOne(Wrappers.<SysUser>lambdaQuery().eq(SysUser::getUsername, "admin"));
+        return admin != null && Boolean.TRUE.equals(admin.getActive())
+                && Boolean.TRUE.equals(admin.getMustChangePassword())
+                && encoder.matches(password, admin.getPasswordHash());
+    }
+
     public SessionPrincipal login(String username, String password, String ip) {
         String normalized = username == null ? "" : username.trim();
         String key = normalized.toLowerCase() + "|" + (ip == null ? "" : ip);

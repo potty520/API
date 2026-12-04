@@ -7,6 +7,9 @@ import com.example.ingestion.security.TokenService;
 import com.example.ingestion.service.AuditService;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
 
 import java.time.LocalDateTime;
 import java.util.Map;
@@ -28,6 +31,18 @@ public class AuthController {
     public Map<String, Object> health() {
         // 免鉴权端点只暴露存活探针所需的最小信息, 运行态指标走 /api/dashboard(需登录)
         return Map.of("ok", true, "time", LocalDateTime.now());
+    }
+
+    @GetMapping("/login/setup")
+    public ResponseEntity<Map<String, String>> loginSetup(HttpServletRequest request,
+            @Value("${INGESTION_SHOW_INITIAL_PASSWORD:false}") boolean showInitialPassword) {
+        String initialPassword = System.getenv("INGESTION_INIT_ADMIN_PASSWORD");
+        boolean local = "127.0.0.1".equals(request.getRemoteAddr())
+                && "127.0.0.1".equals(request.getServerName())
+                && request.getHeader("Forwarded") == null && request.getHeader("X-Forwarded-For") == null;
+        Map<String, String> setup = showInitialPassword && local && auth.isInitialAdminPassword(initialPassword)
+                ? Map.of("username", "admin", "password", initialPassword) : Map.of();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(setup);
     }
 
     @PostMapping("/login")

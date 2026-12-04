@@ -111,7 +111,8 @@ public class InterfaceHttpClient {
     private String resolveToken(InterfaceTask task, Map<String, Object> auth) {
         String fixed = String.valueOf(auth.getOrDefault("fixedToken", ""));
         if (!fixed.isBlank()) return fixed;
-        CachedToken cached = tokenCache.get(task.getId());
+        Long taskId = task.getId();
+        CachedToken cached = taskId == null ? null : tokenCache.get(taskId);
         if (cached != null && cached.expiresAt().isAfter(Instant.now().plusSeconds(30))) return cached.token();
         String tokenUrl = String.valueOf(auth.getOrDefault("tokenUrl", ""));
         if (tokenUrl.isBlank()) throw new ApiException(422, "Token 认证未配置 fixedToken 或 tokenUrl");
@@ -127,7 +128,7 @@ public class InterfaceHttpClient {
             if (node.isMissingNode() || node.isNull() || node.asText().isBlank()) throw new ApiException(422, "Token 响应中找不到字段: " + tokenPath);
             long expires = Long.parseLong(String.valueOf(auth.getOrDefault("expiresInSec", "3600")));
             CachedToken value = new CachedToken(node.asText(), Instant.now().plusSeconds(Math.max(60, expires)));
-            tokenCache.put(task.getId(), value);
+            if (taskId != null) tokenCache.put(taskId, value);
             return value.token();
         } catch (ApiException error) {
             throw error;

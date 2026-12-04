@@ -168,7 +168,7 @@ public class ManagementController {
         SessionPrincipal user = auth.current();
         requireAny(user, "tasks", "execute", "logs", "data");
         LambdaQueryWrapper<InterfaceTask> query = Wrappers.lambdaQuery();
-        if (!search.isBlank()) query.and(q -> q.like(InterfaceTask::getName, search).or().like(InterfaceTask::getCode, search).or().like(InterfaceTask::getUrl, search));
+        if (!search.isBlank()) query.and(q -> q.like(InterfaceTask::getName, search).or().like(InterfaceTask::getCode, search).or().like(InterfaceTask::getUrl, search).or().like(InterfaceTask::getReadTable, search));
         if (!status.isBlank()) query.eq(InterfaceTask::getStatus, status);
         query.orderByDesc(InterfaceTask::getId);
         return Map.of("items", tasks.selectList(query).stream().map(this::publicTask).toList(), "runningTaskIds", engine.runningTaskIds());
@@ -212,12 +212,25 @@ public class ManagementController {
     public Map<String, Object> toggleTask(@PathVariable Long id, @RequestBody Map<String, Object> body, HttpServletRequest request) throws Exception {
         SessionPrincipal user = auth.require("tasks");
         InterfaceTask task = requireTask(id);
-        task.setEnabled(bool(body.get("enabled"), false));
+        boolean enabled = bool(body.get("enabled"), false);
+        if (enabled && !CronSupport.valid(task.getCronExpr())) throw new ApiException(422, "请先设置有效的执行计划");
+        task.setEnabled(enabled);
         task.setUpdatedAt(LocalDateTime.now());
         tasks.updateById(task);
         scheduler.schedule(task);
         audit.record(user, Boolean.TRUE.equals(task.getEnabled()) ? "启用任务" : "停用任务", "任务配置", task.getCode(), ip(request));
         return Map.of("ok", true);
+    }
+
+    @PostMapping("/tasks/preview")
+    public Map<String, Object> previewTask(@RequestBody Map<String, Object> body, HttpServletRequest request) throws Exception {
+        SessionPrincipal user = auth.require("tasks");
+        Long id = longValue(body.get("id"), null);
+        InterfaceTask current = id == null ? null : requireTask(id);
+        InterfaceTask draft = normalizeTask(body, current, user.username());
+        Map<String, Object> result = engine.testInterface(draft);
+        audit.record(user, "预览建表结构", "任务配置", draft.getCode(), ip(request));
+        return result;
     }
 
     @PostMapping("/tasks/{id}/test")
@@ -432,8 +445,14 @@ public class ManagementController {
         String cron;
         try { cron = CronSupport.normalize(required(body, "cronExpr", "Cron 表达式")); }
         catch (Exception error) { throw new ApiException(422, "Cron 表达式无效: " + error.getMessage()); }
-        String url = required(body, "url", "接口 URL");
-        try { URI.create(url); } catch (Exception error) { throw new ApiException(422, "接口 URL 不合法"); }
+        String sourceType = string(body.getOrDefault("sourceType", current != null && current.isDatabaseExchange() ? "database" : "http"));
+        if (!List.of("http", "database").contains(sourceType)) throw new ApiException(422, "未知任务来源类型");
+        boolean exchange = "database".equals(sourceType);
+        if (current != null && current.isDatabaseExchange() != exchange) throw new ApiException(422, "已有任务不能更改来源类型");
+        String url = exchange ? "" : required(body, "url", "接口 URL");
+        if (!exchange) {
+            try { URI.create(url); } catch (Exception error) { throw new ApiException(422, "接口 URL 不合法"); }
+        }
         String method = string(body.getOrDefault("method", "GET")).toUpperCase(Locale.ROOT);
         if (!List.of("GET", "POST").contains(method)) throw new ApiException(422, "请求方式仅支持 GET/POST");
         String authType = string(body.getOrDefault("authType", "none")).toLowerCase(Locale.ROOT);
@@ -449,7 +468,15 @@ public class ManagementController {
         task.setName(required(body, "name", "任务名称"));
         task.setCode(JsonAnalyzer.snake(required(body, "code", "任务编码")).toUpperCase(Locale.ROOT));
         task.setGroupId(longValue(body.get("groupId"), null)); task.setUrl(url); task.setMethod(method);
-        task.setDescription(string(body.get("description"))); task.setEnabled(bool(body.get("enabled"), false));
+        task.setSourceType(sourceType);
+        if (exchange) {
+            task.setReadDatasourceId(longValue(body.get("readDatasourceId"), current == null ? null : current.getReadDatasourceId()));
+            task.setReadTable(string(body.getOrDefault("readTable", current == null ? "" : current.getReadTable())));
+        }
+        task.setDescription(string(body.get("description")));
+        boolean enabled = bool(body.get("enabled"), false);
+        if (enabled && !CronSupport.valid(cron)) throw new ApiException(422, "执行计划无效，请检查 Cron 表达式");
+        task.setEnabled(enabled);
         task.setStatus(current == null ? "未执行" : current.getStatus());
         Map<String, Object> headers = body.get("headers") instanceof Map<?, ?> headerMap ? stringMap(headerMap) : new LinkedHashMap<>();
         Map<String, Object> query = body.get("query") instanceof Map<?, ?> queryMap ? stringMap(queryMap) : new LinkedHashMap<>();
@@ -465,13 +492,20 @@ public class ManagementController {
         task.setBodyJson(jsons.write(payload));
         task.setAuthType(authType); task.setAuthJsonEnc(crypto.encrypt(jsons.write(authConfig)));
         task.setRootPath(string(body.get("rootPath"))); task.setDatasourceId(datasourceId);
+        if (body.containsKey("fieldRules")) {
+            task.setFieldRulesJson(jsons.write(JsonAnalyzer.fieldRules(jsons.mapper().valueToTree(body.get("fieldRules")))));
+        } else if (current != null) {
+            task.setFieldRulesJson(current.getFieldRulesJson());
+        }
         String tableName = string(body.get("tableName"));
         task.setTableName(JsonAnalyzer.snake(tableName.isBlank() ? "auto_data_" + task.getCode() : tableName));
         task.setUniqueKey(string(body.get("uniqueKey"))); task.setCronExpr(cron);
         task.setRetryCount(clamp(integer(body.get("retryCount"), 2), 0, 10));
         task.setRetryIntervalSec(clamp(integer(body.get("retryIntervalSec"), 5), 0, 3600));
         task.setTimeoutSec(clamp(integer(body.get("timeoutSec"), 30), 1, 600));
-        task.setSourceLabel(string(body.get("sourceLabel")).isBlank() ? url : string(body.get("sourceLabel")));
+        String sourceLabel = exchange ? task.getReadTable() : url;
+        task.setSourceLabel(string(body.get("sourceLabel")).isBlank() ? sourceLabel : string(body.get("sourceLabel")));
+        if (exchange) engine.validateExchange(task, source);
         task.setNextRunAt(current == null ? null : current.getNextRunAt());
         task.setLastRunAt(current == null ? null : current.getLastRunAt()); task.setLastSuccessAt(current == null ? null : current.getLastSuccessAt());
         task.setCreatedBy(createdBy); task.setCreatedAt(current == null ? now : current.getCreatedAt()); task.setUpdatedAt(now);
@@ -488,6 +522,9 @@ public class ManagementController {
     private Map<String, Object> publicTask(InterfaceTask task) {
         Map<String, Object> map = bean(task);
         map.remove("authJsonEnc");
+        map.remove("fieldRulesJson");
+        map.put("fieldRules", task.getFieldRulesJson() == null ? List.of()
+                : JsonAnalyzer.fieldRules(jsons.tree(task.getFieldRulesJson())));
         Map<String, Object> headers = jsons.map(task.getHeadersJson());
         Map<String, Object> query = jsons.map(task.getQueryJson());
         Map<String, Object> payload = jsons.map(task.getBodyJson());

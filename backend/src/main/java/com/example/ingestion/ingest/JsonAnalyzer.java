@@ -120,6 +120,65 @@ public class JsonAnalyzer {
         return new Analysis(columns, rows, children, fieldMapping, records.size() - rows.size());
     }
 
+    public record FieldRule(String path, String column, String type) {}
+
+    public static List<FieldRule> fieldRules(JsonNode rules) {
+        if (rules == null || rules.isNull()) return List.of();
+        if (!rules.isArray() || rules.size() > 100) throw new ApiException(422, "字段映射须为数组，最多 100 列");
+        List<FieldRule> result = new ArrayList<>();
+        Set<String> names = new HashSet<>();
+        Set<String> paths = new HashSet<>();
+        for (JsonNode rule : rules) {
+            String path = rule.path("path").asText("").trim();
+            String column = rule.path("column").asText("").trim().toLowerCase(Locale.ROOT);
+            String type = rule.path("type").asText("auto");
+            if (path.isBlank() || path.length() > 200 || Arrays.stream(path.split("\\.", -1)).anyMatch(String::isBlank)) {
+                throw new ApiException(422, "字段路径无效，请用点号分隔对象层级");
+            }
+            if (!column.matches("[\\p{L}][\\p{L}\\p{N}_]{0,29}") || !names.add(column) || !paths.add(path)) {
+                throw new ApiException(422, "字段路径与列名不能重复，列名须为字母开头的 1–30 位字母、数字或下划线");
+            }
+            if (!Set.of("auto", "text", "json").contains(type)) throw new ApiException(422, "未知字段类型: " + type);
+            result.add(new FieldRule(path, column, type));
+        }
+        return result;
+    }
+
+    public Analysis analyze(List<JsonNode> records, List<FieldRule> rules) {
+        if (rules.isEmpty()) return analyze(records);
+        Map<String, ColumnDef> columns = new LinkedHashMap<>();
+        Map<String, String> mapping = new LinkedHashMap<>();
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (FieldRule rule : rules) mapping.put(rule.column(), rule.path());
+        for (int index = 0; index < records.size(); index++) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            boolean matched = false;
+            for (FieldRule rule : rules) {
+                JsonNode value = at(records.get(index), rule.path());
+                matched |= !value.isMissingNode();
+                boolean auto = rule.type().equals("auto");
+                boolean structured = value.isContainerNode();
+                if (auto && structured) throw new ApiException(422, "对象或数组请使用 JSON 类型，或选择其子字段: " + rule.path());
+                Object scalar = null;
+                if (!value.isMissingNode() && !value.isNull()) {
+                    if (auto) scalar = cleanScalar(value);
+                    else scalar = rule.type().equals("json") || structured ? jsons.write(value) : value.asText();
+                }
+                row.put(rule.column(), scalar);
+                if (!auto) columns.put(rule.column(), new ColumnDef("text", 0));
+                else if (scalar != null) columns.merge(rule.column(), logicalType(scalar), this::mergeType);
+            }
+            if (!matched) continue;
+            row.put("_record_hash", Hashing.sha256(row));
+            row.put("_source_index", index);
+            rows.add(row);
+        }
+        if (!records.isEmpty() && rows.isEmpty()) throw new ApiException(422, "记录未匹配任何映射路径");
+        Map<String, ColumnDef> ordered = new LinkedHashMap<>();
+        for (FieldRule rule : rules) ordered.put(rule.column(), columns.getOrDefault(rule.column(), new ColumnDef("string", 255)));
+        return new Analysis(ordered, rows, Map.of(), mapping, records.size() - rows.size());
+    }
+
     public String mapBusinessKey(String configuredKey, Analysis analysis) {
         if (configuredKey == null || configuredKey.isBlank()) return "";
         String direct = snake(configuredKey);

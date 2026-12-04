@@ -38,6 +38,12 @@ class CronSupportTest {
     }
 
     @Test
+    void rejectsOutOfRangeMinuteEvenWhenQuartzTreatsItAsAWildcard() {
+        assertFalse(CronSupport.valid("0 99 9 * * ?"));
+        assertThrows(IllegalArgumentException.class, () -> CronSupport.nextRuns("0 99 9 * * ?", 3));
+    }
+
+    @Test
     void computesIncreasingNextRunTimes() {
         List<LocalDateTime> runs = CronSupport.nextRuns("0 0/5 * * * ?", 3);
         assertEquals(3, runs.size());

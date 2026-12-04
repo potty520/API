@@ -25,7 +25,11 @@ public class SchemaMigrator implements ApplicationRunner {
 
     private static final List<Migration> MIGRATIONS = List.of(
             new Migration("sys_user", "must_change_password", "TINYINT NOT NULL DEFAULT 0"),
-            new Migration("audit_log", "chain_version", "INT NOT NULL DEFAULT 1")
+            new Migration("audit_log", "chain_version", "INT NOT NULL DEFAULT 1"),
+            new Migration("interface_task", "field_rules_json", "MEDIUMTEXT NULL"),
+            new Migration("interface_task", "source_type", "VARCHAR(16) NOT NULL DEFAULT 'http'"),
+            new Migration("interface_task", "read_datasource_id", "BIGINT NULL"),
+            new Migration("interface_task", "read_table", "VARCHAR(64) NULL")
     );
 
     private final DataSource dataSource;

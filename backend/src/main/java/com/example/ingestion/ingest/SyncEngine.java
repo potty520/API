@@ -23,6 +23,8 @@ import java.util.concurrent.TimeUnit;
 @Service
 public class SyncEngine {
     public record ExecuteOptions(String triggerType, boolean fullRefresh, String requestedBy) {}
+    private record SourceBatch(Integer status, long durationMs, JsonAnalyzer.Extraction extraction,
+                               JsonAnalyzer.Analysis exchange, InterfaceHttpClient.HttpResult http) {}
     private record SyncOutcome(TargetDatabase.IngestStats mainStats, List<Map<String, Object>> schemaChanges,
                                List<String> childNames, boolean existed, boolean hasUniqueKey, long pruned) {}
 
@@ -36,13 +38,14 @@ public class SyncEngine {
     private final ColumnCommenter commenter;
     private final InterfaceHttpClient http;
     private final JsonAnalyzer analyzer;
+    private final DatabaseExchange exchange;
     private final TargetDatabaseFactory databases;
     private final Jsons jsons;
     private final Set<Long> running = ConcurrentHashMap.newKeySet();
 
     public SyncEngine(InterfaceTaskMapper tasks, DataSourceConfigMapper sources, ExecutionRunMapper runs,
                       SchemaVersionMapper versions, AlertRecordMapper alerts, SystemSettingMapper settings,
-                      InterfaceHttpClient http, JsonAnalyzer analyzer, TargetDatabaseFactory databases, Jsons jsons, AlertNotifier notifier, ColumnCommenter commenter) {
+                      InterfaceHttpClient http, JsonAnalyzer analyzer, TargetDatabaseFactory databases, Jsons jsons, AlertNotifier notifier, ColumnCommenter commenter, DatabaseExchange exchange) {
         this.tasks = tasks;
         this.sources = sources;
         this.runs = runs;
@@ -51,6 +54,7 @@ public class SyncEngine {
         this.settings = settings;
         this.http = http;
         this.analyzer = analyzer;
+        this.exchange = exchange;
         this.databases = databases;
         this.jsons = jsons;
         this.notifier = notifier;
@@ -62,23 +66,89 @@ public class SyncEngine {
     }
 
     public Map<String, Object> testInterface(Long taskId) {
-        InterfaceTask task = requireTask(taskId);
-        InterfaceHttpClient.HttpResult response = http.call(task);
-        JsonAnalyzer.Extraction extraction = analyzer.extract(response.payload(), task.getRootPath());
-        JsonAnalyzer.Analysis analysis = analyzer.analyze(extraction.records().stream().limit(200).toList());
+        return testInterface(requireTask(taskId));
+    }
+
+    public void validateExchange(InterfaceTask task, DataSourceConfig target) {
+        exchange.validate(task, target);
+    }
+
+    public Map<String, Object> testInterface(InterfaceTask task) {
+        SourceBatch response = readSource(task, true);
+        JsonAnalyzer.Extraction extraction = extract(task, response);
+        var sample = extraction.records().stream().limit(200).toList();
+        var rules = fieldRules(task);
+        var detected = task.isDatabaseExchange() ? response.exchange() : analyzer.analyze(sample);
+        var analysis = rules.isEmpty() ? detected : analyzer.analyze(sample, rules);
+        String key = mappedKey(task, analysis, rules);
+        Map<String, String> sqlTypes = new LinkedHashMap<>();
+        DataSourceConfig source = sources.selectById(task.getDatasourceId());
+        if (source != null) {
+            try (TargetDatabase database = databases.create(source)) {
+                analysis.columns().forEach((name, type) -> sqlTypes.put(name, database.typeSql(type)));
+            }
+        }
         Map<String, Object> children = new LinkedHashMap<>();
         analysis.childTables().forEach((name, child) -> children.put(name, Map.of("columns", child.columns, "count", child.rows.size())));
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("httpStatus", response.status());
         result.put("responseMs", response.durationMs());
         result.put("detectedRoot", extraction.detectedRoot());
-        result.put("totalCount", extraction.records().size());
+        result.put("totalCount", task.isDatabaseExchange() ? analysis.rows().size() : extraction.records().size());
         result.put("columns", analysis.columns());
         result.put("fieldMapping", analysis.fieldMapping());
+        result.put("detectedFields", detected.fieldMapping());
+        result.put("table", resolveTable(task));
+        result.put("sqlTypes", sqlTypes);
+        result.put("uniqueColumn", analysis.columns().containsKey(key) ? key : "_record_hash");
+        result.put("sampleCount", task.isDatabaseExchange() ? analysis.rows().size() : sample.size());
         result.put("childTables", children);
-        result.put("sample", extraction.records().stream().limit(3).toList());
-        result.put("rawPreview", response.raw().substring(0, Math.min(50000, response.raw().length())));
+        if (!task.isDatabaseExchange()) result.put("sample", extraction.records().stream().limit(3).toList());
+        if (response.http() != null) {
+            String raw = response.http().raw();
+            result.put("rawPreview", raw.substring(0, Math.min(50000, raw.length())));
+        }
         return result;
+    }
+
+    private SourceBatch readSource(InterfaceTask task, boolean preview) {
+        if (task.isDatabaseExchange()) {
+            var snapshot = exchange.read(task, preview);
+            var extraction = new JsonAnalyzer.Extraction(List.of(), task.getReadTable(), snapshot.analysis().rows().size());
+            return new SourceBatch(null, snapshot.durationMs(), extraction, snapshot.analysis(), null);
+        }
+        InterfaceHttpClient.HttpResult response = http.call(task);
+        return new SourceBatch(response.status(), response.durationMs(), null, null, response);
+    }
+
+    private JsonAnalyzer.Extraction extract(InterfaceTask task, SourceBatch response) {
+        return response.http() == null ? response.extraction() : analyzer.extract(response.http().payload(), task.getRootPath());
+    }
+
+    private List<JsonAnalyzer.FieldRule> fieldRules(InterfaceTask task) {
+        return task.isDatabaseExchange() || task.getFieldRulesJson() == null ? List.of() : JsonAnalyzer.fieldRules(jsons.tree(task.getFieldRulesJson()));
+    }
+
+    private String mappedKey(InterfaceTask task, JsonAnalyzer.Analysis analysis, List<JsonAnalyzer.FieldRule> rules) {
+        String requested = task.getUniqueKey();
+        if (task.isDatabaseExchange()) {
+            return analysis.fieldMapping().entrySet().stream()
+                    .filter(entry -> entry.getValue().equalsIgnoreCase(requested))
+                    .map(Map.Entry::getKey).findFirst().orElseThrow(() -> new ApiException(422, "找不到交换唯一键"));
+        }
+        String key = rules.stream().filter(rule -> rule.path().equals(requested))
+                .map(JsonAnalyzer.FieldRule::column).findFirst()
+                .orElseGet(() -> analyzer.mapBusinessKey(requested, analysis));
+        if (!rules.isEmpty() && !key.isBlank() && !analysis.rows().isEmpty()) {
+            var column = analysis.columns().get(key);
+            if (column == null || "text".equals(column.type())) {
+                throw new ApiException(422, "业务唯一 Key 须映射为可索引的自动类型列，或留空使用记录哈希");
+            }
+            if (analysis.rows().stream().anyMatch(row -> row.get(key) == null)) {
+                throw new ApiException(422, "映射后的业务唯一 Key 存在空值: " + key);
+            }
+        }
+        return key;
     }
 
     public long testDataSource(Long sourceId) throws Exception {
@@ -90,8 +160,9 @@ public class SyncEngine {
     }
 
     public ExecutionRun execute(Long taskId, ExecuteOptions options) {
-        if (!running.add(taskId)) throw new ApiException(409, "同一任务正在执行，已阻止重复调度");
         InterfaceTask task = requireTask(taskId);
+        if (task.isDatabaseExchange() && options.fullRefresh()) throw new ApiException(422, "数据交换仅支持按唯一键新增和更新");
+        if (!running.add(taskId)) throw new ApiException(409, "同一任务正在执行，已阻止重复调度");
         String runNo = id("RUN");
         String batchId = id("BATCH");
         LocalDateTime started = LocalDateTime.now();
@@ -102,7 +173,7 @@ public class SyncEngine {
         task.setUpdatedAt(started);
         tasks.updateById(task);
 
-        InterfaceHttpClient.HttpResult response = null;
+        SourceBatch response = null;
         int attempts = 0;
         try {
             int maxAttempts = Math.max(1, Optional.ofNullable(task.getRetryCount()).orElse(0) + 1);
@@ -110,7 +181,7 @@ public class SyncEngine {
             while (attempts < maxAttempts) {
                 attempts++;
                 try {
-                    response = http.call(task);
+                    response = readSource(task, false);
                     break;
                 } catch (RuntimeException error) {
                     last = error;
@@ -119,8 +190,9 @@ public class SyncEngine {
                 }
             }
             if (response == null && last != null) throw last;
-            JsonAnalyzer.Extraction extraction = analyzer.extract(response.payload(), task.getRootPath());
-            JsonAnalyzer.Analysis analysis = analyzer.analyze(extraction.records());
+            JsonAnalyzer.Extraction extraction = extract(task, response);
+            var rules = fieldRules(task);
+            JsonAnalyzer.Analysis analysis = task.isDatabaseExchange() ? response.exchange() : analyzer.analyze(extraction.records(), rules);
             if (analysis.rows().isEmpty()) {
                 finishEmpty(run, task, response, attempts, extraction.totalRaw(), started);
                 return runs.selectById(run.getId());
@@ -129,23 +201,24 @@ public class SyncEngine {
             DataSourceConfig source = sources.selectById(task.getDatasourceId());
             if (source == null || !Boolean.TRUE.equals(source.getActive())) throw new ApiException(422, "目标数据源不存在或未启用");
             String table = resolveTable(task);
-            String configuredKey = analyzer.mapBusinessKey(task.getUniqueKey(), analysis);
+            String configuredKey = mappedKey(task, analysis, rules);
             List<String> previousChildren = latestChildNames(taskId);
             int batchSize = settingInt("batch_size", 1000);
 
+            long writeStarted = System.nanoTime();
             SyncOutcome outcome;
             try (TargetDatabase database = databases.create(source)) {
-                InterfaceHttpClient.HttpResult finalResponse = response;
                 outcome = database.transaction(connection -> sync(connection, database, task, table, analysis, configuredKey,
                         options.fullRefresh(), batchId, previousChildren, batchSize));
             }
 
+            long writeMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - writeStarted);
             boolean pendingKey = outcome.existed() && !outcome.hasUniqueKey() && !options.fullRefresh();
             String taskStatus = pendingKey ? "待配置主键" : "成功";
             String warning = pendingKey ? "缺失增量唯一Key，仅按记录哈希追加新数据，不更新、不覆盖历史数据" : "";
             String syncMode = options.fullRefresh() ? "人工全量" : !outcome.existed() ? "首次全量" : outcome.hasUniqueKey() ? "增量" : "安全追加";
             LocalDateTime ended = LocalDateTime.now();
-            updateSuccessfulRun(run, response, attempts, analysis, extraction, outcome, syncMode, taskStatus, warning, ended, started);
+            updateSuccessfulRun(run, response, attempts, analysis, extraction, outcome, syncMode, taskStatus, warning, ended, started, writeMs);
             task.setStatus(taskStatus);
             task.setLastSuccessAt(ended);
             task.setUpdatedAt(ended);
@@ -266,6 +339,9 @@ public class SyncEngine {
                 if (database.tableExists(connection, childTable)) childTables.add(Map.of("name", child, "table", childTable, "items", database.preview(childTable, limit)));
             }
             return Map.of("table", table, "items", database.preview(table, limit), "childTables", childTables);
+        } catch (java.sql.SQLException error) {
+            log.warn("Could not preview target table for task {}", taskId, error);
+            throw new ApiException(422, "无法读取目标数据，请在数据源管理中测试连接并检查读取权限");
         }
     }
 
@@ -287,7 +363,7 @@ public class SyncEngine {
         return run;
     }
 
-    private void finishEmpty(ExecutionRun run, InterfaceTask task, InterfaceHttpClient.HttpResult response, int attempts, int totalRaw, LocalDateTime started) {
+    private void finishEmpty(ExecutionRun run, InterfaceTask task, SourceBatch response, int attempts, int totalRaw, LocalDateTime started) {
         LocalDateTime ended = LocalDateTime.now();
         run.setStatus("成功"); run.setSyncMode("无数据"); run.setEndedAt(ended); run.setDurationMs(duration(started));
         run.setHttpStatus(response.status()); run.setResponseMs(response.durationMs()); run.setAttemptCount(attempts);
@@ -295,9 +371,9 @@ public class SyncEngine {
         task.setStatus("成功"); task.setLastSuccessAt(ended); task.setUpdatedAt(ended); tasks.updateById(task);
     }
 
-    private void updateSuccessfulRun(ExecutionRun run, InterfaceHttpClient.HttpResult response, int attempts,
+    private void updateSuccessfulRun(ExecutionRun run, SourceBatch response, int attempts,
                                      JsonAnalyzer.Analysis analysis, JsonAnalyzer.Extraction extraction, SyncOutcome outcome,
-                                     String syncMode, String taskStatus, String warning, LocalDateTime ended, LocalDateTime started) {
+                                     String syncMode, String taskStatus, String warning, LocalDateTime ended, LocalDateTime started, long writeMs) {
         run.setStatus(taskStatus.equals("待配置主键") ? "部分成功" : "成功"); run.setSyncMode(syncMode);
         run.setEndedAt(ended); run.setDurationMs(duration(started)); run.setHttpStatus(response.status());
         run.setResponseMs(response.durationMs()); run.setAttemptCount(attempts); run.setTotalCount((long) analysis.rows().size());
@@ -305,7 +381,7 @@ public class SyncEngine {
         run.setSkippedCount(outcome.mainStats().skipped()); run.setFailedCount(0L);
         run.setEmptyCount((long) (extraction.totalRaw() - analysis.rows().size())); run.setSchemaChanges(jsons.write(outcome.schemaChanges()));
         run.setErrorMessage(warning);
-        run.setDetailJson(jsons.write(Map.of("root", extraction.detectedRoot(), "childTables", outcome.childNames(), "pruned", outcome.pruned())));
+        run.setDetailJson(jsons.write(Map.of("root", extraction.detectedRoot(), "childTables", outcome.childNames(), "pruned", outcome.pruned(), "writeMs", writeMs)));
         runs.updateById(run);
     }
 
@@ -321,7 +397,7 @@ public class SyncEngine {
         version.setBatchId(batchId); version.setCreatedAt(LocalDateTime.now()); versions.insert(version);
     }
 
-    private void fail(ExecutionRun run, InterfaceTask task, InterfaceHttpClient.HttpResult response, int attempts, LocalDateTime started, Exception error) {
+    private void fail(ExecutionRun run, InterfaceTask task, SourceBatch response, int attempts, LocalDateTime started, Exception error) {
         LocalDateTime ended = LocalDateTime.now();
         run.setStatus("失败"); run.setEndedAt(ended); run.setDurationMs(duration(started)); run.setAttemptCount(attempts);
         if (response != null) { run.setHttpStatus(response.status()); run.setResponseMs(response.durationMs()); }

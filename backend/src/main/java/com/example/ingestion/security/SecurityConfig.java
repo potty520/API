@@ -25,7 +25,7 @@ public class SecurityConfig {
         return http.csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers("/api/login", "/api/health", "/demo-api/**", "/", "/index.html",
+                        .requestMatchers("/api/login", "/api/login/setup", "/api/health", "/demo-api/**", "/", "/index.html",
                                 "/assets/**", "/favicon.ico", "/favicon.svg").permitAll()
                         .requestMatchers("/api/**").authenticated()
                         // 默认拒绝: 以后新增 actuator 等端点不会被顺手放开

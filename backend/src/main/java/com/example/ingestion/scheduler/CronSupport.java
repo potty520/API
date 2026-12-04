@@ -23,7 +23,22 @@ public final class CronSupport {
         }
         if (fields.length != 6 && fields.length != 7) throw new IllegalArgumentException("Cron 必须是 6 位或 7 位 Quartz 表达式");
         if (fields[3].equals("*") && fields[5].equals("*")) fields[5] = "?";
+        checkSingleValue(fields[0], 0, 59, "秒");
+        checkSingleValue(fields[1], 0, 59, "分钟");
+        checkSingleValue(fields[2], 0, 23, "小时");
+        checkSingleValue(fields[3], 1, 31, "日期");
+        checkSingleValue(fields[4], 1, 12, "月份");
+        checkSingleValue(fields[5], 1, 7, "星期");
         return String.join(" ", fields);
+    }
+
+    // Quartz interprets some out-of-range numbers as internal wildcard markers.
+    private static void checkSingleValue(String field, int min, int max, String label) {
+        if (!field.matches("[0-9]+")) return;
+        int value = Integer.parseInt(field);
+        if (value < min || value > max) {
+            throw new IllegalArgumentException(label + "须在 " + min + "–" + max + " 之间");
+        }
     }
 
     public static List<LocalDateTime> nextRuns(String input, int count) {

@@ -2,7 +2,7 @@
 # ============================================================
 #  全新部署一键脚本 (Linux)
 #  用法: 上传 jar 与 deploy/ 目录到服务器, 以 root 执行
-#        sudo APP_DB_PASS='你的强密码' ./fresh-deploy.sh
+#        sudo APP_DB_PASS='数据库密码' INGESTION_INIT_ADMIN_PASSWORD='自选初始密码' ./fresh-deploy.sh
 #  前提: MySQL 已安装并运行; jar 已放到 $APP_DIR 下
 #  说明: 不提供弱默认密码; 密码只写入 0600 的 env 文件, 由 systemd EnvironmentFile 加载
 # ============================================================
@@ -33,6 +33,12 @@ for bad in "'" '"' '`' '$' '\'; do
     *"$bad"*) fail "APP_DB_PASS 不能包含 ${bad} 字符" ;;
   esac
 done
+
+# 管理员初始密码可选，只在首次初始化账号时使用。
+ADMIN_PASSWORD="${INGESTION_INIT_ADMIN_PASSWORD:-}"
+if [ -n "$ADMIN_PASSWORD" ] && [[ ! "$ADMIN_PASSWORD" =~ ^[A-Za-z0-9_@%+=.,:!-]{12,72}$ ]]; then
+  fail "INGESTION_INIT_ADMIN_PASSWORD 须为 12–72 位，只能使用字母、数字及 _@%+=.,:!-"
+fi
 
 echo "== [1/6] 建目录与专用账号 =="
 if ! id -u "$APP_USER" >/dev/null 2>&1; then useradd -r -s /sbin/nologin -d "$APP_DIR" "$APP_USER"; fi
@@ -83,6 +89,8 @@ TARGET_DB_PORT=${DB_PORT}
 TARGET_DB_NAME=json_ingestion_target
 TARGET_DB_USER=${DB_USER}
 TARGET_DB_PASSWORD=${APP_DB_PASS}
+INGESTION_INIT_ADMIN_PASSWORD=${ADMIN_PASSWORD}
+INGESTION_SHOW_INITIAL_PASSWORD=${INGESTION_SHOW_INITIAL_PASSWORD:-false}
 INGESTION_SECRET_FILE=${APP_DIR}/data/.secret
 INGESTION_ALLOW_PRIVATE_URLS=${INGESTION_ALLOW_PRIVATE_URLS:-true}
 INGESTION_PORT=${INGESTION_PORT}
@@ -124,6 +132,11 @@ if [ "$SERVER_ADDRESS" = "127.0.0.1" ]; then
   echo "  (只监听回环, 请按 deploy/nginx-json-ingestion.conf 配好 HTTPS 反代后再对外访问)"
 fi
 echo "初始账号: admin / config / runner / viewer"
-echo "初始密码: 未通过 INGESTION_INIT_*_PASSWORD 指定, 已随机生成并只输出一次, 用下面命令查看:"
+if [ -n "$ADMIN_PASSWORD" ]; then
+  echo "全新数据库的 admin 使用部署时设置的 INGESTION_INIT_ADMIN_PASSWORD。"
+  echo "其余初始账号的随机密码可在首次启动日志中查看。"
+else
+  echo "全新数据库的初始密码为随机密码，可在首次启动日志中查看。"
+fi
 echo "  journalctl -u json-ingestion | grep '一次性初始密码'"
-echo "所有初始账号首次登录都会被强制修改密码"
+echo "首次登录需要改密，重新部署不会重置已有账号的密码。"

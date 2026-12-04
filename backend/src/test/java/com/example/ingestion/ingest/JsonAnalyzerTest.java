@@ -116,4 +116,21 @@ class JsonAnalyzerTest {
         assertEquals("field", JsonAnalyzer.snake(null));
         assertEquals("field", JsonAnalyzer.snake("###"));
     }
+
+    @Test
+    void mappedFieldsExcludeUnselectedDataAndStoreNestedJson() {
+        var rules = JsonAnalyzer.fieldRules(json("""
+                [{"path":"id","column":"issue_id","type":"auto"},
+                 {"path":"user","column":"author_json","type":"json"}]
+                """));
+        var analysis = analyzer.analyze(List.of(json("""
+                {"id":42,"user":{"login":"example"},"labels":[{"name":"bug"}],"body":"ignored"}
+                """)), rules);
+
+        assertEquals(List.of("issue_id", "author_json"), List.copyOf(analysis.columns().keySet()));
+        assertEquals(new JsonAnalyzer.ColumnDef("text", 0), analysis.columns().get("author_json"));
+        assertEquals("{\"login\":\"example\"}", analysis.rows().get(0).get("author_json"));
+        assertEquals("issue_id", analyzer.mapBusinessKey("id", analysis));
+        assertEquals(0, analysis.childTables().size());
+    }
 }

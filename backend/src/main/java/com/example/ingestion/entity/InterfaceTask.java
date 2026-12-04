@@ -16,6 +16,13 @@ public class InterfaceTask {
     private Long groupId;
     private String url;
     private String method;
+    private String sourceType;
+    private Long readDatasourceId;
+    private String readTable;
+
+    public boolean isDatabaseExchange() {
+        return "database".equals(sourceType);
+    }
     private String description;
     private Boolean enabled;
     private String status;
@@ -25,6 +32,7 @@ public class InterfaceTask {
     private String authType;
     private String authJsonEnc;
     private String rootPath;
+    private String fieldRulesJson;
     private Long datasourceId;
     private String tableName;
     private String uniqueKey;
